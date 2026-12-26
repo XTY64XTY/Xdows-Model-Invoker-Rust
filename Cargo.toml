@@ -1,9 +1,9 @@
 [package]
 name = "xdows-model-invoker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Safe Rust bindings for Standard, Flash, Pro, and Adaptive Xdows-Model inference, with the full model set embedded"
+description = "Safe Rust bindings for Flash, Pro, and Adaptive Xdows-Model inference, with the full model set embedded"
 license = "MIT"
 repository = "https://github.com/XTY64XTY/Xdows-Model-Invoker-Rust"
 readme = "README.md"

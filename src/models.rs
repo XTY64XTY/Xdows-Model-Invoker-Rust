@@ -5,9 +5,8 @@
 //! files from disk, so [`crate::ModelLibrary::ensure_models`] writes the bytes
 //! for the selected mode into a directory before initialization.
 //!
-//! The set is **8 ONNX files and 4 JSON manifests**:
+//! The set is **7 ONNX files and 3 JSON manifests**:
 //!
-//! * `Xdows-Model.onnx` + `Xdows-Model.threshold.json`
 //! * `Xdows-Model-Flash.onnx` + `Xdows-Model-Flash.threshold.json`
 //! * `Xdows-Model-Pro.onnx` + `Xdows-Model-Pro.threshold.json` +
 //!   `Xdows-Model-Pro.manifest.json`
@@ -21,7 +20,7 @@
 //! by the managed invoker, so it is carried here to keep the Pro model set
 //! deployable as a unit.
 //!
-//! [`Xdows-Model-Invoker\Models`]: https://github.com/XTY64XTY/Xdows-Model/tree/main/Xdows-Model-Invoker/Models
+//! [`Xdows-Model-Invoker\Models`]: https://github.com/XTY64XTY/Xdows-Model/tree/master/Xdows-Model-Invoker/Models
 
 use crate::ModelMode;
 
@@ -33,16 +32,6 @@ pub struct ModelAsset {
     /// The embedded file contents.
     pub bytes: &'static [u8],
 }
-
-const STANDARD: ModelAsset = ModelAsset {
-    file_name: "Xdows-Model.onnx",
-    bytes: include_bytes!("../models/Xdows-Model.onnx"),
-};
-
-const STANDARD_THRESHOLD: ModelAsset = ModelAsset {
-    file_name: "Xdows-Model.threshold.json",
-    bytes: include_bytes!("../models/Xdows-Model.threshold.json"),
-};
 
 const FLASH: ModelAsset = ModelAsset {
     file_name: "Xdows-Model-Flash.onnx",
@@ -96,8 +85,6 @@ const PRO_IMPORT_BEHAVIOR: ModelAsset = ModelAsset {
 
 /// The complete embedded deployment set, in the order the files are written.
 pub static ALL: &[&ModelAsset] = &[
-    &STANDARD,
-    &STANDARD_THRESHOLD,
     &FLASH,
     &FLASH_THRESHOLD,
     &PRO_MAIN,
@@ -109,8 +96,6 @@ pub static ALL: &[&ModelAsset] = &[
     &PRO_STRUCTURAL,
     &PRO_IMPORT_BEHAVIOR,
 ];
-
-static STANDARD_FULL: &[&ModelAsset] = &[&STANDARD, &STANDARD_THRESHOLD];
 
 static FLASH_FULL: &[&ModelAsset] = &[&FLASH, &FLASH_THRESHOLD];
 
@@ -125,21 +110,20 @@ static PRO_FULL: &[&ModelAsset] = &[
     &PRO_IMPORT_BEHAVIOR,
 ];
 
-static ADAPTIVE_FULL: &[&ModelAsset] = ALL;
-
 /// Returns the embedded assets that the native library needs for `mode`.
 ///
 /// The selection mirrors `ResolveModelPath`/`ModelNameForMode` in
-/// `xdows_model_native.cpp`: Standard and Flash use a single model, Pro loads
-/// the fusion model plus its five stacking branches, and Adaptive pulls in the
-/// Standard, Flash, and Pro model sets. Every mode also receives the matching
+/// `xdows_model_native.cpp`: Flash uses a single model, Pro loads
+/// the fusion model plus its five stacking branches, and Adaptive loads the
+/// top-level Flash model together with the Pro ensemble. Adaptive still uses
+/// Standard features inside the Pro hybrid vector, but it does not load or run
+/// the standalone Standard model. Every loaded model receives its matching
 /// recommended-threshold manifest.
 pub fn for_mode(mode: ModelMode) -> &'static [&'static ModelAsset] {
     match mode {
-        ModelMode::Standard => STANDARD_FULL,
         ModelMode::Flash => FLASH_FULL,
         ModelMode::Pro => PRO_FULL,
-        ModelMode::Adaptive => ADAPTIVE_FULL,
+        ModelMode::Adaptive => ALL,
     }
 }
 
@@ -162,50 +146,71 @@ mod tests {
 
     #[test]
     fn embedded_set_matches_the_xdows_model_deployment() {
-        assert_eq!(ALL.len(), 12, "expected 8 ONNX files and 4 JSON manifests");
-        assert_eq!(count_by_extension(".onnx"), 8);
-        assert_eq!(count_by_extension(".json"), 4);
+        assert_eq!(ALL.len(), 10, "expected 7 ONNX files and 3 JSON manifests");
+        assert_eq!(count_by_extension(".onnx"), 7);
+        assert_eq!(count_by_extension(".json"), 3);
     }
 
     #[test]
     fn for_mode_covers_expected_files() {
-        assert_eq!(for_mode(ModelMode::Standard).len(), 2);
         assert_eq!(for_mode(ModelMode::Flash).len(), 2);
         assert_eq!(for_mode(ModelMode::Pro).len(), 8);
-        assert_eq!(for_mode(ModelMode::Adaptive).len(), 12);
+        assert_eq!(for_mode(ModelMode::Adaptive).len(), 10);
     }
 
     #[test]
     fn for_mode_always_includes_required_main_model() {
-        let standard = for_mode(ModelMode::Standard);
-        assert!(standard.iter().any(|a| a.file_name == "Xdows-Model.onnx"));
+        let flash = for_mode(ModelMode::Flash);
+        assert!(flash
+            .iter()
+            .any(|a| a.file_name == "Xdows-Model-Flash.onnx"));
         let pro = for_mode(ModelMode::Pro);
         assert!(pro.iter().any(|a| a.file_name == "Xdows-Model-Pro.onnx"));
     }
 
     #[test]
     fn every_mode_ships_its_recommended_threshold_manifest() {
-        let cases = [
-            (ModelMode::Standard, "Xdows-Model.threshold.json"),
-            (ModelMode::Flash, "Xdows-Model-Flash.threshold.json"),
-            (ModelMode::Pro, "Xdows-Model-Pro.threshold.json"),
-            (ModelMode::Adaptive, "Xdows-Model.threshold.json"),
+        let cases: &[(ModelMode, &[&str])] = &[
+            (ModelMode::Flash, &["Xdows-Model-Flash.threshold.json"]),
+            (ModelMode::Pro, &["Xdows-Model-Pro.threshold.json"]),
+            (
+                ModelMode::Adaptive,
+                &[
+                    "Xdows-Model-Flash.threshold.json",
+                    "Xdows-Model-Pro.threshold.json",
+                ],
+            ),
         ];
         for (mode, expected) in cases {
-            assert!(
-                for_mode(mode).iter().any(|a| a.file_name == expected),
-                "{mode} is missing {expected}"
-            );
+            for expected in *expected {
+                assert!(
+                    for_mode(*mode)
+                        .iter()
+                        .any(|asset| asset.file_name == *expected),
+                    "{mode} is missing {expected}"
+                );
+            }
         }
     }
 
     #[test]
     fn pro_asset_set_matches_the_embedded_manifest() {
         let manifest = std::str::from_utf8(PRO_MANIFEST.bytes).expect("manifest is UTF-8");
-        assert!(
-            manifest.contains("\"FusionInputCount\": 5"),
-            "not a five-branch manifest"
-        );
+        for expected in [
+            "\"FeatureSchemaVersion\": 5",
+            "\"FeatureCount\": 5203",
+            "\"FeatureHash\": \"4ccafa3b\"",
+            "\"FusionInputCount\": 5",
+            "\"InputDimension\": 128",
+            "\"FeatureOffset\": 427",
+            "\"FeatureOffset\": 547",
+            "\"FeatureOffset\": 579",
+        ] {
+            assert!(
+                manifest.contains(expected),
+                "Pro manifest does not contain {expected}"
+            );
+        }
 
         for asset in PRO_FULL {
             if asset.file_name.starts_with("Xdows-Model-Pro-") && asset.file_name.ends_with(".onnx")
@@ -217,5 +222,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adaptive_uses_flash_and_pro_without_the_standalone_standard_model() {
+        let adaptive = for_mode(ModelMode::Adaptive);
+        assert!(adaptive
+            .iter()
+            .any(|asset| asset.file_name == "Xdows-Model-Flash.onnx"));
+        assert!(adaptive
+            .iter()
+            .any(|asset| asset.file_name == "Xdows-Model-Pro.onnx"));
+        assert!(adaptive
+            .iter()
+            .any(|asset| asset.file_name == "Xdows-Model-Pro-Standard.onnx"));
+        assert!(
+            !adaptive
+                .iter()
+                .any(|asset| asset.file_name == "Xdows-Model.onnx"),
+            "Adaptive does not load the standalone Standard model"
+        );
     }
 }

@@ -21,7 +21,7 @@ const CONFIGURE_THRESHOLDS_SYMBOL: &str = "XdowsModelNativeConfigureThresholds";
 /// process-wide rather than per-session. It exists so that
 /// [`ModelLibrary::set_auto_threshold_selection`] can flip the manifest switch
 /// without silently resetting the thresholds a caller already configured.
-static CURRENT_FIXED_THRESHOLDS: Mutex<[f32; 3]> = Mutex::new([92.0, 96.0, 94.0]);
+static CURRENT_FIXED_THRESHOLDS: Mutex<[f32; 2]> = Mutex::new([96.0, 94.0]);
 
 /// A loaded `Xdows-Model-Native.dll` and its validated function table.
 ///
@@ -69,9 +69,9 @@ impl ModelLibrary {
 
     /// Writes the embedded model files required by `mode` into `directory`.
     ///
-    /// Existing files are left in place when their size matches the embedded
-    /// asset, so repeated calls are idempotent and never overwrite a model that
-    /// a caller placed deliberately. This mirrors the C#
+    /// An existing file is left in place only when its contents match the
+    /// embedded asset, so repeated calls are idempotent while a stale file of
+    /// the same size is still replaced. This mirrors the C#
     /// `ModelInvoker.EnsureModelAvailable` flow, which resolves the model files
     /// from the `Models` directory next to the assembly. The native library does
     /// not need to be loaded to call this function.
@@ -81,22 +81,36 @@ impl ModelLibrary {
 
     /// Writes the complete embedded model set into `directory`.
     ///
-    /// That is the 8 ONNX files and the 4 JSON manifests — the fusion model and
-    /// the five stacking branches, plus the Pro manifest and the recommended
-    /// thresholds for Standard, Flash, and Pro. Useful when a deployment wants
+    /// That is 7 ONNX files and 3 JSON manifests: Flash, the Pro fusion model,
+    /// its five branches, the Pro manifest and the recommended thresholds
+    /// for Flash and Pro. Useful when a deployment wants
     /// every model available up front instead of extracting them per mode.
-    /// Existing files are preserved like [`ensure_models`](Self::ensure_models).
+    /// Existing files with identical contents are preserved like
+    /// [`ensure_models`](Self::ensure_models).
     pub fn ensure_all_models(directory: &Path) -> Result<()> {
         write_assets(directory, crate::models::ALL)
     }
 
     /// Sets the process-level decision thresholds for sessions created afterwards.
     ///
-    /// Mirrors the managed `ModelInvoker.ConfigureThresholds`: the three fixed
+    /// Mirrors the managed `ModelInvoker.ConfigureThresholds`: the two fixed
     /// thresholds become the malware boundary, and automatic manifest selection
     /// is turned on or off at the same time. Call this before
     /// [`ModelInvoker::initialize`] so the new values are picked up.
     pub fn configure_thresholds(&self, thresholds: &Thresholds) -> Result<()> {
+        let fixed = [thresholds.fixed_flash, thresholds.fixed_pro];
+        self.apply_thresholds(Some(fixed), thresholds.auto_selection)
+    }
+
+    /// Turns automatic threshold-manifest selection on or off.
+    ///
+    /// The fixed thresholds configured by the last
+    /// [`configure_thresholds`](Self::configure_thresholds) call are preserved.
+    pub fn set_auto_threshold_selection(&self, enabled: bool) -> Result<()> {
+        self.apply_thresholds(None, enabled)
+    }
+
+    fn apply_thresholds(&self, fixed: Option<[f32; 2]>, auto: bool) -> Result<()> {
         let configure = self
             .api
             .configure_thresholds()
@@ -105,12 +119,14 @@ impl ModelLibrary {
                 windows_error: 0,
             })?;
 
-        let fixed = [
-            thresholds.fixed_standard,
-            thresholds.fixed_flash,
-            thresholds.fixed_pro,
-        ];
-        let status = unsafe { configure(fixed.as_ptr(), i32::from(thresholds.auto_selection)) };
+        let mut current = CURRENT_FIXED_THRESHOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fixed = fixed.unwrap_or(*current);
+        // The current DLL reads two floats. Older DLLs read three and reject
+        // non-finite values, so guard against both overreads and misconfiguration.
+        let args = [fixed[0], fixed[1], f32::NAN];
+        let status = unsafe { configure(args.as_ptr(), i32::from(auto)) };
 
         let status = NativeStatus::from_code(status);
         if status != NativeStatus::Ok {
@@ -121,31 +137,8 @@ impl ModelLibrary {
             });
         }
 
-        if let Ok(mut current) = CURRENT_FIXED_THRESHOLDS.lock() {
-            *current = fixed;
-        }
+        *current = fixed;
         Ok(())
-    }
-
-    /// Turns automatic threshold-manifest selection on or off.
-    ///
-    /// The fixed thresholds configured by the last
-    /// [`configure_thresholds`](Self::configure_thresholds) call are preserved.
-    pub fn set_auto_threshold_selection(&self, enabled: bool) -> Result<()> {
-        let fixed = CURRENT_FIXED_THRESHOLDS
-            .lock()
-            .map(|current| *current)
-            .unwrap_or([92.0, 96.0, 94.0]);
-
-        self.configure_thresholds(&Thresholds {
-            fixed_standard: fixed[0],
-            fixed_flash: fixed[1],
-            fixed_pro: fixed[2],
-            recommended_standard: fixed[0],
-            recommended_flash: fixed[1],
-            recommended_pro: fixed[2],
-            auto_selection: enabled,
-        })
     }
 }
 
@@ -159,7 +152,9 @@ fn write_assets(directory: &Path, assets: &[&ModelAsset]) -> Result<()> {
     for asset in assets {
         let target = directory.join(asset.file_name);
         if let Ok(metadata) = fs::metadata(&target) {
-            if metadata.len() as usize == asset.bytes.len() {
+            if metadata.len() as usize == asset.bytes.len()
+                && fs::read(&target).is_ok_and(|existing| existing == asset.bytes)
+            {
                 continue;
             }
         }
@@ -244,14 +239,10 @@ pub struct ScanResult {
 /// yields [`ScanVerdict::Clean`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thresholds {
-    /// Fixed (malware) threshold for Standard, in percent.
-    pub fixed_standard: f32,
     /// Fixed (malware) threshold for Flash, in percent.
     pub fixed_flash: f32,
     /// Fixed (malware) threshold for Pro, in percent.
     pub fixed_pro: f32,
-    /// Recommended (suspicious) threshold for Standard, in percent.
-    pub recommended_standard: f32,
     /// Recommended (suspicious) threshold for Flash, in percent.
     pub recommended_flash: f32,
     /// Recommended (suspicious) threshold for Pro, in percent.
@@ -263,14 +254,12 @@ pub struct Thresholds {
 }
 
 impl Default for Thresholds {
-    /// The values the native library starts with: 92 / 96 / 94 percent fixed,
+    /// The values the native library starts with: 96 / 94 percent fixed,
     /// with automatic manifest selection enabled.
     fn default() -> Self {
         Self {
-            fixed_standard: 92.0,
             fixed_flash: 96.0,
             fixed_pro: 94.0,
-            recommended_standard: 92.0,
             recommended_flash: 96.0,
             recommended_pro: 94.0,
             auto_selection: true,
@@ -291,7 +280,7 @@ pub struct ModelInvoker {
 }
 
 impl ModelInvoker {
-    /// Initializes one of the four Xdows-Model modes.
+    /// Initializes one of the three Xdows-Model modes.
     ///
     /// When `model_directory` is `Some(dir)`, the embedded model files and
     /// manifests for `mode` are first extracted into `dir` (overriding only
@@ -309,6 +298,10 @@ impl ModelInvoker {
             Some(directory) => directory.to_path_buf(),
             None => default_model_directory(),
         };
+        // Native initialization snapshots the process-wide threshold table.
+        let _guard = CURRENT_FIXED_THRESHOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         ModelLibrary::ensure_models(&resolved_directory, mode)?;
 
         let encoded_directory = encode_path(&resolved_directory)?;
@@ -333,17 +326,15 @@ impl ModelInvoker {
         let session = NonNull::new(raw_session).ok_or(Error::InvalidNativeResult(
             "initialize returned a null session",
         ))?;
-        Ok(Self {
+        let invoker = Self {
             library: library.clone(),
             session,
             mode,
             _not_sync: PhantomData,
-        })
-    }
-
-    /// Initializes Standard mode.
-    pub fn standard(library: &ModelLibrary, model_directory: Option<&Path>) -> Result<Self> {
-        Self::initialize(library, ModelMode::Standard, model_directory)
+        };
+        // Old DLLs reuse these mode numbers but reject the new session-info size.
+        invoker.thresholds()?;
+        Ok(invoker)
     }
 
     /// Initializes Flash mode.
@@ -383,14 +374,9 @@ impl ModelInvoker {
 
     /// Runs inference on a caller-supplied feature vector.
     ///
-    /// Mirrors the managed `ModelInvoker.PredictWithMlNet`: no file is read and
-    /// no feature extraction happens, so the caller owns the feature layout.
-    /// The vector length selects the model input — `299` for Standard, `68` for
-    /// Flash, and for Pro either the hybrid vector (`519` legacy or `5143`,
-    /// which the native library splits across the five stacking branches) or the
-    /// fusion vector (the branch count, `4` or `5`). Adaptive sessions reject
-    /// this call, matching the managed API, which only predicts through its
-    /// Standard session.
+    /// Flash takes 128 features. Pro takes either a 5203-element hybrid vector
+    /// (branch offsets 0, 299, 427, 547, 579) or five branch probabilities.
+    /// Adaptive requires a file and rejects this call.
     pub fn predict(&self, features: &[f32]) -> Result<ScanResult> {
         let predict = self.library.api.predict().ok_or(Error::MissingSymbol {
             symbol: PREDICT_SYMBOL,
@@ -451,11 +437,20 @@ impl ModelInvoker {
             self.library.api.copy_and_free_string(raw.model_path);
         }
 
+        let expected_count = match self.mode {
+            ModelMode::Flash => 128,
+            ModelMode::Pro => 5,
+            ModelMode::Adaptive => 0,
+        };
+        if raw.mode != self.mode.as_raw() || raw.feature_count != expected_count {
+            return Err(Error::InvalidNativeResult(
+                "incompatible session mode or feature count",
+            ));
+        }
+
         Ok(Thresholds {
-            fixed_standard: raw.fixed_standard,
             fixed_flash: raw.fixed_flash,
             fixed_pro: raw.fixed_pro,
-            recommended_standard: raw.recommended_standard,
             recommended_flash: raw.recommended_flash,
             recommended_pro: raw.recommended_pro,
             auto_selection: raw.auto_threshold_selection != 0,
@@ -565,9 +560,7 @@ mod tests {
     fn embedded_extraction_is_idempotent() {
         let dir = default_model_directory().join("idempotent-test");
         std::fs::create_dir_all(&dir).unwrap();
-        // Write only the Standard model and confirm the helper does not fail when
-        // the rest are absent; we exercise the write path via a tiny asset.
-        let asset = models_for_mode(ModelMode::Standard)[0];
+        let asset = models_for_mode(ModelMode::Flash)[0];
         let target = dir.join(asset.file_name);
         std::fs::write(&target, asset.bytes).unwrap();
         let first_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
@@ -575,9 +568,28 @@ mod tests {
         // Sleep briefly so a rewrite would change mtime on filesystems with coarse
         // timestamp granularity, then ensure_models and assert the file was kept.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        crate::ModelLibrary::ensure_models(&dir, ModelMode::Standard).unwrap();
+        crate::ModelLibrary::ensure_models(&dir, ModelMode::Flash).unwrap();
         let second_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
         assert_eq!(first_mtime, second_mtime, "model file was rewritten");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn embedded_extraction_replaces_same_size_stale_content() {
+        let dir = default_model_directory().join("same-size-replacement-test");
+        let asset = models_for_mode(ModelMode::Flash)[0];
+        let target = dir.join(asset.file_name);
+        let mut stale = asset.bytes.to_vec();
+        stale[0] ^= 0xff;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&target, &stale).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().len(),
+            asset.bytes.len() as u64
+        );
+
+        crate::ModelLibrary::ensure_models(&dir, ModelMode::Flash).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), asset.bytes);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

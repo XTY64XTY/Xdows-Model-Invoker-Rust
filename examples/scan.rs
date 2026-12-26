@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = env::args().collect();
     if arguments.len() != 5 {
         eprintln!(
-            "Usage: {} <native-dll> <model-directory> <standard|flash|pro|adaptive> <file>",
+            "Usage: {} <native-dll> <model-directory> <flash|pro|adaptive> <file>",
             arguments.first().map_or("scan", String::as_str)
         );
         std::process::exit(2);
@@ -30,13 +30,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn parse_mode(value: &str) -> Result<ModelMode, std::io::Error> {
     match value.to_ascii_lowercase().as_str() {
-        "standard" => Ok(ModelMode::Standard),
         "flash" => Ok(ModelMode::Flash),
         "pro" => Ok(ModelMode::Pro),
         "adaptive" => Ok(ModelMode::Adaptive),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "mode must be standard, flash, pro, or adaptive",
+            "mode must be flash, pro, or adaptive",
         )),
     }
 }

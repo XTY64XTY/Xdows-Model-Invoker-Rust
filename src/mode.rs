@@ -4,15 +4,13 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(i32)]
 pub enum ModelMode {
-    /// Full Standard feature extraction and inference.
-    #[default]
-    Standard = 0,
     /// Low-latency Flash inference.
-    Flash = 1,
+    #[default]
+    Flash = 0,
     /// Pro hybrid or stacking inference.
-    Pro = 2,
-    /// Flash-to-Standard-to-Pro adaptive inference.
-    Adaptive = 3,
+    Pro = 1,
+    /// Flash-first adaptive inference that escalates uncertain files to Pro.
+    Adaptive = 2,
 }
 
 impl ModelMode {
@@ -25,7 +23,6 @@ impl ModelMode {
 impl fmt::Display for ModelMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Standard => "Standard",
             Self::Flash => "Flash",
             Self::Pro => "Pro",
             Self::Adaptive => "Adaptive",

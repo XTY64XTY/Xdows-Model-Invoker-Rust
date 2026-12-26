@@ -35,10 +35,8 @@ pub(crate) struct RawSessionInfo {
     pub mode: i32,
     pub feature_count: i32,
     pub auto_threshold_selection: i32,
-    pub fixed_standard: f32,
     pub fixed_flash: f32,
     pub fixed_pro: f32,
-    pub recommended_standard: f32,
     pub recommended_flash: f32,
     pub recommended_pro: f32,
     pub model_path: *mut u16,
@@ -51,10 +49,8 @@ impl Default for RawSessionInfo {
             mode: 0,
             feature_count: 0,
             auto_threshold_selection: 0,
-            fixed_standard: 0.0,
             fixed_flash: 0.0,
             fixed_pro: 0.0,
-            recommended_standard: 0.0,
             recommended_flash: 0.0,
             recommended_pro: 0.0,
             model_path: std::ptr::null_mut(),
@@ -466,13 +462,11 @@ mod tests {
 
     #[test]
     fn raw_session_info_has_expected_pointer_alignment() {
-        // 3 leading i32 + 1 threshold flag i32 + 6 f32, then one pointer.
-        let tail = if cfg!(target_pointer_width = "64") {
-            48
-        } else {
-            40
-        };
-        assert_eq!(std::mem::size_of::<RawSessionInfo>(), tail);
+        // Four i32 fields and four f32 thresholds precede ModelPath.
+        assert_eq!(
+            std::mem::size_of::<RawSessionInfo>(),
+            32 + std::mem::size_of::<*mut u16>()
+        );
     }
 
     #[test]
